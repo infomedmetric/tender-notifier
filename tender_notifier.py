@@ -1772,7 +1772,7 @@ def _format_tender_notification(t: dict) -> str:
         return v if len(v) <= n else v[: n - 1] + "…"
 
     # Layout matches the approved screenshot exactly: one bubble, compact lines.
-    badge = "✅ AI-checked" if t.get("ai_verified") else "⚠️ keyword match (AI unavailable)"
+    badge = "✅ AI-checked" if t.get("ai_verified") else "⚠️ NOT AI-checked — verify manually"
     lines = [f"🔔 New tender — {badge}", "", clip(t.get("title"), 220)]
     meta = []
     if t.get("source"):
@@ -1856,23 +1856,16 @@ def review_and_notify(candidates, whatsapp_state):
             mark_as_notified(c["id"])
             continue
 
+        # AI could not check this tender (e.g. Groq 401 / quota / outage).
+        # Default: still send it, clearly labelled as NOT AI-checked, so nothing is lost.
+        # Set SKIP_UNVERIFIED_ALERTS=1 in Render to restore the old skip behaviour.
         skip_all_unverified = os.environ.get("SKIP_UNVERIFIED_ALERTS", "0").strip().lower() in ("1", "true", "yes")
         if not ai_verified:
-            title_l = c["title"].lower()
-            strong_hit = any(
-                k in title_l
-                for k in (
-                    "dialysis", "hemodialysis", "hemodial", "bbraun", "b braun",
-                    "dialog+", "ultrasound", "x-ray", "xray", "ct scan",
-                    "steriliz", "autoclave", "cssd", "reverse osmosis", "ro system",
-                    "water treatment", "biomedical", "medical imaging",
-                    "maintenance and repair", "calibration",
-                )
-            )
-            if skip_all_unverified or not strong_hit:
-                print(f"⏭️ Skipping unverified candidate: {c['title'][:60]}", flush=True)
+            if skip_all_unverified:
+                print(f"⏭️ Skipping unverified candidate (SKIP_UNVERIFIED_ALERTS=1): {c['title'][:60]}", flush=True)
+                mark_as_notified(c["id"])
                 continue
-            print(f"⚠️ AI unavailable but strong keyword match — queue for approval: {c['title'][:60]}", flush=True)
+            print(f"⚠️ AI unavailable — sending UNVERIFIED alert: {c['title'][:60]}", flush=True)
 
         try:
             score_val = match_score if str(match_score).replace(".", "").isdigit() else 0
