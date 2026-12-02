@@ -1029,14 +1029,20 @@ def send_whatsapp_tender(t: dict):
     session = _get_evolution_session()
     instance = quote(INSTANCE_NAME, safe="")
     text_url = f"{EVOLUTION_BASE}/message/sendText/{instance}"
+    delivered = 0
     for number in WHATSAPP_NUMBERS:
         masked = number[:5] + "***" + number[-2:] if len(number) > 7 else "***"
         try:
             r = session.post(text_url, json={"number": number, "text": body},
                              headers=headers, timeout=(10, 45))
-            print(f"✅ WhatsApp text ({masked}): {r.status_code}", flush=True)
+            if 200 <= r.status_code < 300:
+                delivered += 1
+                print(f"✅ WhatsApp text ({masked}): {r.status_code}", flush=True)
+            else:
+                print(f"❌ WhatsApp text FAILED ({masked}): HTTP {r.status_code} {r.text[:150]}", flush=True)
         except Exception as e:
             print(f"❌ Send error ({masked}): {e}", flush=True)
+    return delivered == len(WHATSAPP_NUMBERS)
 
 
 
@@ -1113,16 +1119,34 @@ def _merkato_load_inertia(session, url):
     if r.status_code != 200 or not r.text:
         print(f"⚠️ 2merkato HTTP {r.status_code} for {url[:90]}", flush=True)
         return None
-    m = re.search(r'data-page="([^"]+)"', r.text)
+    import html as html_lib
+    # Current 2merkato layout: <script data-page="app" type="application/json">{...}</script>
+    # The JSON is inside the script element (no HTML escaping), so read it directly.
+    m = re.search(r'<script[^>]*data-page="app"[^>]*type="application/json"[^>]*>(.*?)</script>', r.text, re.S)
     if not m:
-        print(f"⚠️ 2merkato page had no data-page JSON: {url[:90]}", flush=True)
-        return None
-    try:
-        import html as html_lib
-        return json.loads(html_lib.unescape(m.group(1)))
-    except Exception as e:
-        print(f"⚠️ 2merkato data-page parse failed: {e}", flush=True)
-        return None
+        m = re.search(r'<script[^>]*type="application/json"[^>]*data-page="app"[^>]*>(.*?)</script>', r.text, re.S)
+    if m:
+        try:
+            payload = json.loads(m.group(1))
+            if isinstance(payload, dict) and isinstance(payload.get("props"), dict):
+                return payload
+        except Exception as e:
+            print(f"⚠️ 2merkato script data-page JSON parse failed: {e}", flush=True)
+    # Older layout: attribute-based data-page="<html-escaped JSON>"
+    last_err = None
+    for am in re.finditer(r'data-page="(\{[^"]+)"', r.text):
+        try:
+            payload = json.loads(html_lib.unescape(am.group(1)))
+        except Exception as e:
+            last_err = e
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("props"), dict):
+            return payload
+    if last_err is not None:
+        print(f"⚠️ 2merkato data-page attribute parse failed: {last_err}", flush=True)
+    else:
+        print(f"⚠️ 2merkato page had no Inertia payload: {url[:90]}", flush=True)
+    return None
 
 
 def _html_to_text(raw: str) -> str:
