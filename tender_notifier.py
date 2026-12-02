@@ -1014,7 +1014,7 @@ def send_whatsapp_tender(t: dict):
                               ("GLOBAL_API_KEY", GLOBAL_API_KEY), ("WHATSAPP_NUMBERS", WHATSAPP_NUMBERS)) if not v]
     if missing:
         print(f"❌ Cannot send WhatsApp message: missing env var(s): {', '.join(missing)}", flush=True)
-        return
+        return False
 
     body = _format_tender_notification(t)
     tender_url = (t.get("url") or "").strip()
@@ -1914,9 +1914,9 @@ def review_and_notify(candidates, whatsapp_state):
                 constraints_text=str(constraints or "")[:1000],
                 force_status=True,
             )
-            mark_as_notified(c["id"])
             queued += 1
             notify_items.append({
+                "id": c["id"],
                 "title": c.get("title") or "",
                 "source": c.get("source") or "",
                 "deadline": str(closing_date or c.get("deadline") or ""),
@@ -1934,8 +1934,15 @@ def review_and_notify(candidates, whatsapp_state):
     for item in notify_items:
         if whatsapp_state["sent"] >= whatsapp_state["max"]:
             whatsapp_state["overflow"] += 1
+            # Over the cap: still listed in the app, so don't re-alert it next scan.
+            mark_as_notified(item["id"])
             continue
-        send_whatsapp_tender(item)
+        delivered = send_whatsapp_tender(item)
+        if delivered:
+            mark_as_notified(item["id"])
+        else:
+            # Not marked: the next scan will try this tender again.
+            print(f"⚠️ WhatsApp not delivered; will retry next scan: {item.get('title','')[:60]}", flush=True)
         whatsapp_state["sent"] += 1
         time.sleep(1.0)
     return queued
