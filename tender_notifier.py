@@ -831,6 +831,8 @@ _MEMORY_FALLBACK = set()
 
 
 def is_already_notified(tender_id: str) -> bool:
+    """True if this tender was already alerted OR a person has already decided on it
+    (APPROVED / REJECTED). Rejected tenders must never come back on a re-scan."""
     if not DATABASE_URL:
         return tender_id in _MEMORY_FALLBACK
     try:
@@ -838,6 +840,12 @@ def is_already_notified(tender_id: str) -> bool:
         cur = conn.cursor()
         cur.execute("SELECT 1 FROM notified_tenders WHERE tender_id = %s", (tender_id,))
         result = cur.fetchone()
+        if result is None:
+            cur.execute(
+                "SELECT 1 FROM tenders WHERE id = %s AND status IN ('APPROVED', 'REJECTED')",
+                (tender_id,),
+            )
+            result = cur.fetchone()
         cur.close()
         return result is not None
     except Exception as e:
