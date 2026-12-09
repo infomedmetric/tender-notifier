@@ -1042,7 +1042,7 @@ def send_whatsapp_tender(t: dict):
         masked = number[:5] + "***" + number[-2:] if len(number) > 7 else "***"
         try:
             r = session.post(text_url, json={"number": number, "text": body},
-                             headers=headers, timeout=(10, 45))
+                             headers=headers, timeout=(5, 15))
             if 200 <= r.status_code < 300:
                 delivered += 1
                 print(f"✅ WhatsApp text ({masked}): {r.status_code}", flush=True)
@@ -1939,17 +1939,24 @@ def review_and_notify(candidates, whatsapp_state):
         except Exception as _up_err:
             print(f"⚠️ upsert PENDING_APPROVAL failed: {_up_err}", flush=True)
 
+    consecutive_failures = 0
     for item in notify_items:
         if whatsapp_state["sent"] >= whatsapp_state["max"]:
             whatsapp_state["overflow"] += 1
             # Over the cap: still listed in the app, so don't re-alert it next scan.
             mark_as_notified(item["id"])
             continue
+        if consecutive_failures >= 2:
+            # WhatsApp is down. Stop sending so scraping is not blocked; these stay
+            # unmarked and are retried on the next scan.
+            print("⛔ WhatsApp unreachable (2 failures in a row) — skipping the rest of this scan's alerts.", flush=True)
+            break
         delivered = send_whatsapp_tender(item)
         if delivered:
             mark_as_notified(item["id"])
+            consecutive_failures = 0
         else:
-            # Not marked: the next scan will try this tender again.
+            consecutive_failures += 1
             print(f"⚠️ WhatsApp not delivered; will retry next scan: {item.get('title','')[:60]}", flush=True)
         whatsapp_state["sent"] += 1
         time.sleep(1.0)
