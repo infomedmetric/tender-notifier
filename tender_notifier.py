@@ -184,7 +184,86 @@ def _build_detail_snippet(detail_text: str, max_chars: int = 1200) -> str:
     return front + "\n[...]\n" + "\n[...]\n".join(windows) if windows else front
 
 
-def _build_batch_prompt(chunk_with_indices):
+
+# ---------------------------------------------------------------------------
+# Second notification profile: H TWO O Engineering PLC.
+# Scraping is shared (one scan). Each profile has its own AI brief, its own
+# WhatsApp instance/recipients, and its own "already sent" records (htwo: prefix).
+# H2O is active only when both INSTANCE_NAME_HTWO and WHATSAPP_NUMBERS_HTWO are set.
+# ---------------------------------------------------------------------------
+HTWO_WHATSAPP_NUMBERS = [
+    n.strip() for n in os.environ.get("WHATSAPP_NUMBERS_HTWO", "").split(",") if n.strip()
+]
+HTWO_INSTANCE_NAME = (os.environ.get("INSTANCE_NAME_HTWO") or "").strip()
+HTWO_ENABLED = bool(HTWO_WHATSAPP_NUMBERS and HTWO_INSTANCE_NAME)
+
+# Extra search terms used only when H2O is enabled (chemicals and plant-utility niches).
+HTWO_SEARCH_TERMS = [
+    "chemicals", "antiscalant", "cooling tower", "boiler", "resin",
+    "activated carbon", "dosing pump", "demineralization", "effluent treatment",
+]
+
+# Title words that let a tender through the pre-filter for H2O (AI makes the real call).
+HTWO_TITLE_KEYWORDS = [
+    "antiscalant", "chemical", "reverse osmosis", "ro plant", "ro system", "membrane",
+    "cooling tower", "boiler", "resin", "activated carbon", "filter", "gravel", "sand",
+    "softener", "demineral", "dosing", "flocculant", "polyelectrolyte", "effluent",
+    "sewage", "etp", "stp", "water treatment", "wastewater", "pump", "compressor", "hvac",
+]
+
+HTWO_SYSTEM_INSTRUCTION = (
+    "You are an expert procurement analyst for H TWO O Engineering PLC, an Ethiopian supplier of "
+    "industrial water-treatment chemicals and plant-utility equipment, with design, supply, "
+    "installation and commissioning services. Their strongest fit is:\n"
+    "1) RO and process-water consumables: antiscalants, RO membrane cleaners (CIP), cartridge filters, "
+    "activated carbon, filter sand and gravel, filter aids, ion-exchange resins, for bottling plants, "
+    "breweries, pharmaceutical, textile and hospital users.\n"
+    "2) Packaged water and wastewater plants: design-supply-install-commission lots for industrial RO "
+    "skids, softeners, demineralization units, and factory ETP/STP upgrades.\n"
+    "3) Boiler and cooling-tower treatment: chemical programs, dosing pumps, controllers, and lab/field "
+    "monitoring, especially when tied to commissioning and periodic checks.\n"
+    "4) Electromechanical and utility packages: centrifugal, booster or metering pumps, compressors, "
+    "HVAC, heat pumps, and plant spares where installation is bundled with supply.\n"
+    "5) Hospital and hotel water systems: dialysis or CSSD pre-treatment, hot-water loops, domestic filtration.\n"
+    "Mark RELEVANT: specification-driven water-treatment chemicals (antiscalant, membrane cleaner, "
+    "dechlorinator, flocculant, polyelectrolyte, boiler and cooling chemicals), resins, activated carbon, "
+    "filter media, RO, softener or demineralization plant supply/installation, dosing pumps, and "
+    "industrial pumps or compressors bundled with installation.\n"
+    "Mark NOT relevant: bulk commodity chemicals sold without specifications (alum, chlorine, lime) when "
+    "it is a pure high-volume trade, borehole drilling, transmission pipelines, concrete reservoirs, "
+    "civil construction, medicines, laboratory-only reagents, generic office, IT or furniture supply, "
+    "and anything unrelated to water treatment, plant utilities or industrial process water.\n\n"
+    "You will be given a numbered list of tenders, each with a Detail excerpt from the tender's own page "
+    "(windows of text joined by [...] markers; treat each window as real page text).\n\n"
+    "Analyze EACH tender independently and return a JSON object with a single key \"tenders\" whose value "
+    "is an array, one object per tender, covering every index given, with EXACTLY this shape:\n"
+    '{"tenders": [{"index": 0, "relevant": true, "match_score": 85, '
+    '"reason": "max 12 words why it matches or not", '
+    '"procurement_object": "the object of procurement as stated on the page", '
+    '"constraints": "key eligibility or bid requirements actually stated in the text. If the excerpt does not '
+    "contain this, respond exactly with 'Not stated in provided text'.\", "
+    '"closing_date": "the bid closing date and time EXACTLY as written in the text. If absent, respond exactly '
+    "with 'Not stated in provided text'. Do not confuse this with a publish date.\"}, ...]}\n"
+    "Respond with ONLY that JSON object, no markdown fences, no commentary."
+)
+
+
+def _pre_filter_ok(title: str) -> bool:
+    """Scrape pre-filter: medMETRIC keywords, or H2O keywords when H2O is enabled."""
+    if is_relevant_tender(title):
+        return True
+    if not HTWO_ENABLED:
+        return False
+    low = (title or "").lower()
+    return any(k in low for k in HTWO_TITLE_KEYWORDS)
+
+
+def _dedupe_key(tender_id: str, profile: str) -> str:
+    """medMETRIC keeps its plain id; H2O records get an 'htwo:' prefix."""
+    return tender_id if profile != "htwo" else f"htwo:{tender_id}"
+
+
+def _build_batch_prompt(chunk_with_indices, profile="medmetric"):
     """Builds the system + user prompt for one sub-batch of (index, candidate) pairs."""
     entries = []
     for i, c in chunk_with_indices:
@@ -235,6 +314,8 @@ def _build_batch_prompt(chunk_with_indices):
         "}, ...]}\n"
         "Respond with ONLY that JSON object — no markdown fences, no commentary."
     )
+    if profile == "htwo":
+        system_instruction = HTWO_SYSTEM_INSTRUCTION
     prompt = f"Tenders to analyze:\n\n{joined_entries}"
     return system_instruction, prompt
 
@@ -276,7 +357,7 @@ def _parse_ai_json(raw: str):
     return parsed.get("tenders", []) if isinstance(parsed, dict) else parsed
 
 
-def batch_analyze_tenders(candidates: list):
+def batch_analyze_tenders(candidates: list, profile: str = "medmetric"):
     """
     Analyze candidates, each source with its OWN key so one source can't exhaust
     the other's quota:
@@ -308,7 +389,7 @@ def batch_analyze_tenders(candidates: list):
         for chunk_num, chunk in enumerate(chunks, start=1):
             local_pairs = [(local_i, c) for local_i, (_, c) in enumerate(chunk)]
             global_by_local = {local_i: global_i for local_i, (global_i, _) in enumerate(chunk)}
-            system_instruction, prompt = _build_batch_prompt(local_pairs)
+            system_instruction, prompt = _build_batch_prompt(local_pairs, profile)
 
             used = None
             for prov_name, call in providers:
@@ -498,6 +579,13 @@ MERKATO_SEARCH_TERMS = [
     "medical equipment maintenance", "hospital equipment",
     "B Braun", "Dialog+", "ዲያሊሲስ",
 ]
+
+if HTWO_ENABLED:
+    for _t in HTWO_SEARCH_TERMS:
+        if _t not in EGP_SEARCH_TERMS:
+            EGP_SEARCH_TERMS.append(_t)
+        if _t not in MERKATO_SEARCH_TERMS:
+            MERKATO_SEARCH_TERMS.append(_t)
 
 # How many result pages to walk PER search term (not per whole catalog) —
 # a filtered keyword search returns far fewer pages than the full listing,
@@ -830,6 +918,38 @@ def database_is_connected() -> bool:
 _MEMORY_FALLBACK = set()
 
 
+def _htwo_marked(tender_id: str) -> bool:
+    """True if H2O has already handled this tender (sent, or AI rejected)."""
+    key = "htwo:" + tender_id
+    if not DATABASE_URL:
+        return key in _MEMORY_FALLBACK
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT 1 FROM notified_tenders WHERE tender_id = %s", (key,))
+        result = cur.fetchone()
+        cur.close()
+        return result is not None
+    except Exception as e:
+        print(f"⚠️ H2O DB check failed for {tender_id}: {e}", flush=True)
+        return key in _MEMORY_FALLBACK
+
+
+def _seen_by_all_profiles(tender_id: str) -> bool:
+    """Scraper skip rule: only skip a tender when every active profile has handled it."""
+    if not is_already_notified(tender_id):
+        return False
+    if HTWO_ENABLED:
+        return _htwo_marked(tender_id)
+    return True
+
+
+def _seen_for_profile(tender_id: str, profile: str) -> bool:
+    if profile == "htwo":
+        return _htwo_marked(tender_id)
+    return is_already_notified(tender_id)
+
+
 def is_already_notified(tender_id: str) -> bool:
     """True if this tender was already alerted OR a person has already decided on it
     (APPROVED / REJECTED). Rejected tenders must never come back on a re-scan."""
@@ -1011,6 +1131,13 @@ def send_whatsapp(message):
             print(f"❌ Send error: {e}", flush=True)
 
 
+def _profile_delivery(t: dict):
+    """(recipients, instance name) for the profile this alert belongs to."""
+    if t.get("profile") == "htwo":
+        return HTWO_WHATSAPP_NUMBERS, HTWO_INSTANCE_NAME
+    return WHATSAPP_NUMBERS, INSTANCE_NAME
+
+
 def send_whatsapp_tender(t: dict):
     """Send a tender alert as plain text. Evolution returns 201 for button
     messages even when the phone never receives them, so buttons are not used.
@@ -1018,8 +1145,10 @@ def send_whatsapp_tender(t: dict):
     """
     from urllib.parse import quote
 
-    missing = [n for n, v in (("EVOLUTION_BASE", EVOLUTION_BASE), ("INSTANCE_NAME", INSTANCE_NAME),
-                              ("GLOBAL_API_KEY", GLOBAL_API_KEY), ("WHATSAPP_NUMBERS", WHATSAPP_NUMBERS)) if not v]
+    numbers, instance_name = _profile_delivery(t)
+
+    missing = [n for n, v in (("EVOLUTION_BASE", EVOLUTION_BASE), ("INSTANCE_NAME", instance_name),
+                              ("GLOBAL_API_KEY", GLOBAL_API_KEY), ("WHATSAPP_NUMBERS", numbers)) if not v]
     if missing:
         print(f"❌ Cannot send WhatsApp message: missing env var(s): {', '.join(missing)}", flush=True)
         return False
@@ -1035,10 +1164,10 @@ def send_whatsapp_tender(t: dict):
 
     headers = {"Content-Type": "application/json", "apikey": GLOBAL_API_KEY}
     session = _get_evolution_session()
-    instance = quote(INSTANCE_NAME, safe="")
+    instance = quote(instance_name, safe="")
     text_url = f"{EVOLUTION_BASE}/message/sendText/{instance}"
     delivered = 0
-    for number in WHATSAPP_NUMBERS:
+    for number in numbers:
         masked = number[:5] + "***" + number[-2:] if len(number) > 7 else "***"
         try:
             r = session.post(text_url, json={"number": number, "text": body},
@@ -1050,7 +1179,7 @@ def send_whatsapp_tender(t: dict):
                 print(f"❌ WhatsApp text FAILED ({masked}): HTTP {r.status_code} {r.text[:150]}", flush=True)
         except Exception as e:
             print(f"❌ Send error ({masked}): {e}", flush=True)
-    return delivered == len(WHATSAPP_NUMBERS)
+    return delivered == len(numbers)
 
 
 
@@ -1411,10 +1540,10 @@ def scrape_2merkato(candidates: list):
                     if full_link in seen:
                         continue
                     seen.add(full_link)
-                    if not is_relevant_tender(title_text):
+                    if not _pre_filter_ok(title_text):
                         continue
                     tender_id = f"merkato_{raw_id}"
-                    if is_already_notified(tender_id):
+                    if _seen_by_all_profiles(tender_id):
                         continue
                     if item.get("is_open") is False:
                         print(f"⏭️ Skipping closed 2merkato tender: {title_text}", flush=True)
@@ -1677,7 +1806,7 @@ def scrape_egp(candidates: list):
                             continue
                         seen_this_scan.add(row_key)
 
-                        if not is_relevant_tender(title_text):
+                        if not _pre_filter_ok(title_text):
                             continue
 
                         # Only alert on tenders that are still open for submission.
@@ -1722,7 +1851,7 @@ def scrape_egp(candidates: list):
                             continue
 
                         tender_id = f"egp_{ref_no or item.get('id') or title_text}"
-                        if is_already_notified(tender_id):
+                        if _seen_by_all_profiles(tender_id):
                             continue
 
                         # NOTE: do NOT mark_as_notified() here. Marking happens
@@ -1822,23 +1951,29 @@ def _format_tender_notification(t: dict) -> str:
     ref = clip(t.get("ref_no"), 80)
     if ref:
         lines.append(f"Ref: {ref}")
-    lines += ["", "Review it in the medMETRIC app → Tenders."]
+    if t.get("profile") == "htwo":
+        lines += ["", "Open the link above to review the full tender."]
+    else:
+        lines += ["", "Review it in the medMETRIC app → Tenders."]
     return "\n".join(lines)
 
 
-def review_and_notify(candidates, whatsapp_state):
+def review_and_notify(candidates, whatsapp_state, profile: str = "medmetric"):
     """AI-review one source, save PENDING_APPROVAL, WhatsApp up to the shared cap.
 
     whatsapp_state keys: sent, overflow, max. Returns how many were queued.
     Sending happens here, per source, so an eGP batch is delivered even if the
     2merkato browser later kills the process.
     """
+    candidates = [c for c in candidates if not _seen_for_profile(str(c.get("id") or ""), profile)]
     if not candidates:
         return 0
 
     queued = 0
     notify_items = []
-    batch_results = batch_analyze_tenders(candidates)
+    # H2O never writes to the medMETRIC tenders table; it only tracks its own sends.
+    _write_tender = upsert_tender_record if profile == "medmetric" else (lambda **kw: None)
+    batch_results = batch_analyze_tenders(candidates, profile)
 
     for i, c in enumerate(candidates):
         result = batch_results.get(i) if batch_results is not None else None
@@ -1885,17 +2020,18 @@ def review_and_notify(candidates, whatsapp_state):
                 f"reason: {reason or '(no reason returned)'}",
                 flush=True,
             )
-            mark_as_notified(c["id"])
+            mark_as_notified(_dedupe_key(c["id"], profile))
             continue
 
         # AI could not check this tender (e.g. Groq 401 / quota / outage).
         # Default: still send it, clearly labelled as NOT AI-checked, so nothing is lost.
         # Set SKIP_UNVERIFIED_ALERTS=1 in Render to restore the old skip behaviour.
-        skip_all_unverified = os.environ.get("SKIP_UNVERIFIED_ALERTS", "0").strip().lower() in ("1", "true", "yes")
+        # H2O's pre-filter is broad, so it never sends unverified alerts.
+        skip_all_unverified = profile == "htwo" or os.environ.get("SKIP_UNVERIFIED_ALERTS", "0").strip().lower() in ("1", "true", "yes")
         if not ai_verified:
             if skip_all_unverified:
                 print(f"⏭️ Skipping unverified candidate (SKIP_UNVERIFIED_ALERTS=1): {c['title'][:60]}", flush=True)
-                mark_as_notified(c["id"])
+                mark_as_notified(_dedupe_key(c["id"], profile))
                 continue
             print(f"⚠️ AI unavailable — sending UNVERIFIED alert: {c['title'][:60]}", flush=True)
 
@@ -1907,7 +2043,7 @@ def review_and_notify(candidates, whatsapp_state):
             detail_blob = _readable_stored_description(
                 c.get("detail_text") or c.get("detail") or c.get("description") or reason or ""
             )[:2000]
-            upsert_tender_record(
+            _write_tender(
                 tender_id=str(c.get("id") or ""),
                 title=(c.get("title") or "")[:500],
                 description=detail_blob,
@@ -1924,7 +2060,8 @@ def review_and_notify(candidates, whatsapp_state):
             )
             queued += 1
             notify_items.append({
-                "id": c["id"],
+                "id": _dedupe_key(c["id"], profile),
+                "profile": profile,
                 "title": c.get("title") or "",
                 "source": c.get("source") or "",
                 "deadline": str(closing_date or c.get("deadline") or ""),
@@ -2033,6 +2170,11 @@ def check_for_tenders(force: bool = False):
         except ValueError:
             wa_max = 10
         whatsapp_state = {"sent": 0, "overflow": 0, "max": max(wa_max, 0)}
+        try:
+            htwo_max = int(os.environ.get("NOTIFY_MAX_PER_SCAN_HTWO", "10"))
+        except ValueError:
+            htwo_max = 10
+        htwo_state = {"sent": 0, "overflow": 0, "max": max(htwo_max, 0)}
 
         # eGP FIRST: pure HTTP, finishes in about a minute. Review and notify
         # it before Playwright — on Render Free the instance was being killed
@@ -2053,6 +2195,8 @@ def check_for_tenders(force: bool = False):
             flush=True,
         )
         total_sent += review_and_notify(egp_candidates, whatsapp_state)
+        if HTWO_ENABLED:
+            review_and_notify(egp_candidates, htwo_state, profile="htwo")
         egp_candidates.clear()
         _log_mem("after-egp-review")
 
@@ -2072,6 +2216,8 @@ def check_for_tenders(force: bool = False):
             flush=True,
         )
         total_sent += review_and_notify(merkato_candidates, whatsapp_state)
+        if HTWO_ENABLED:
+            review_and_notify(merkato_candidates, htwo_state, profile="htwo")
 
         print(
             f"=================== SCAN COMPLETE: {total_sent} tenders queued for approval "
